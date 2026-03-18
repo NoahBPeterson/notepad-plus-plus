@@ -2261,6 +2261,99 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			return TRUE;
 		}
 
+		case NPPM_INTERNAL_CHECKFILESTATE_ASYNC:
+		{
+			BufferID bufId = reinterpret_cast<BufferID>(wParam);
+			int view = static_cast<int>(lParam);
+			ScintillaEditView* pView = (view == MAIN_VIEW) ? &_mainEditView : &_subEditView;
+			// Only check if this buffer is still active in its view (stale-tab guard)
+			if (pView->getCurrentBufferID() == bufId)
+			{
+				Buffer* buf = MainFileManager.getBufferByID(bufId);
+				if (buf)
+					buf->checkFileState();
+			}
+			return TRUE;
+		}
+
+		case NPPM_INTERNAL_ASYNC_RELOAD_COMPLETE:
+		{
+			AsyncReloadData* data = reinterpret_cast<AsyncReloadData*>(wParam);
+			Buffer* buf = MainFileManager.getBufferByID(data->bufferID);
+			if (buf && data->success)
+			{
+				// Convert ILoader to Document (must happen on UI thread)
+				Document newDoc = reinterpret_cast<Document>(data->loader->ConvertToDocument());
+
+				// Detach old document from views before swapping
+				bool mainVisible = (_mainEditView.getCurrentBufferID() == data->bufferID);
+				bool subVisible = (_subEditView.getCurrentBufferID() == data->bufferID);
+				unsigned long MODEVENTMASK_ON = NppParameters::getInstance().getScintillaModEventMask();
+
+				if (mainVisible)
+				{
+					_mainEditView.saveCurrentPos();
+					_mainEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_OFF);
+				}
+				if (subVisible)
+				{
+					_subEditView.saveCurrentPos();
+					_subEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_OFF);
+				}
+
+				// Swap the document in the buffer
+				buf->setDocument(newDoc, &_mainEditView);
+
+				// Update buffer metadata
+				buf->setTimestamp(data->fileTimestamp);
+				MainFileManager.setLoadedBufferEncodingAndEol(buf, data->unicodeConvertor,
+					data->resultEncoding, data->resultEolFormat);
+				buf->setUnsync(false);
+				buf->setDirty(false);
+				buf->setLoadedDirty(false);
+				buf->setSavePointDirty(false);
+
+				// Reattach new document to views
+				if (mainVisible)
+				{
+					_mainEditView.execute(SCI_SETDOCPOINTER, 0, buf->getDocument());
+					_mainEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_ON);
+					_mainEditView.restoreCurrentPosPreStep();
+				}
+				if (subVisible)
+				{
+					_subEditView.execute(SCI_SETDOCPOINTER, 0, buf->getDocument());
+					_subEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_ON);
+					_subEditView.restoreCurrentPosPreStep();
+				}
+
+				// Release the extra reference from SCI_CREATELOADER's initial AddRef
+				_mainEditView.execute(SCI_RELEASEDOCUMENT, 0, newDoc);
+
+				// Refresh UI
+				if (mainVisible || subVisible)
+				{
+					activateBuffer(data->bufferID, currentView(), true);
+				}
+			}
+			else
+			{
+				if (data->loader)
+					data->loader->Release();
+			}
+			delete data;
+			return TRUE;
+		}
+
+		case NPPM_INTERNAL_ASYNC_RELOAD_FAILED:
+		{
+			AsyncReloadData* data = reinterpret_cast<AsyncReloadData*>(wParam);
+			if (data->loader)
+				data->loader->Release();
+			delete data;
+			return TRUE;
+		}
+
 		case NPPM_INTERNAL_STOPMONITORING:
 		{
 			Buffer *buf = reinterpret_cast<Buffer *>(wParam);

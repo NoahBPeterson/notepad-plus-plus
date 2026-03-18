@@ -18,6 +18,7 @@
 
 #include <mutex>
 #include "Utf8_16.h"
+#include "ILoader.h"
 
 
 class Notepad_plus;
@@ -69,6 +70,25 @@ struct BufferViewInfo {
 
 const wchar_t UNTITLED_STR[] = L"new ";
 
+// Data passed between UI thread and background reload thread
+struct AsyncReloadData
+{
+	BufferID bufferID = nullptr;
+	Scintilla::ILoader* loader = nullptr;
+	std::wstring fullPathName;
+	int encoding = -1;
+	LangType language = L_TEXT;
+	bool isLargeFile = false;
+	HWND hNotifyWnd = nullptr;
+
+	// Results (written by bg thread, read by UI thread after completion)
+	bool success = false;
+	int resultEncoding = -1;
+	EolType resultEolFormat = EolType::unknown;
+	Utf8_16_Read unicodeConvertor;
+	FILETIME fileTimestamp{};
+};
+
 //File manager class maintains all buffers
 class FileManager final {
 public:
@@ -102,6 +122,7 @@ public:
 	void setLoadedBufferEncodingAndEol(Buffer* buf, const Utf8_16_Read& UnicodeConvertor, int encoding, EolType bkformat);
 	bool reloadBuffer(BufferID id);
 	bool reloadBufferDeferred(BufferID id);
+	bool reloadBufferAsync(BufferID id, HWND hNotifyWnd);
 	SavingStatus saveBuffer(BufferID id, const wchar_t* filename, bool isCopy = false);
 	bool backupCurrentBuffer();
 	bool deleteBufferBackup(BufferID id);
@@ -238,6 +259,10 @@ public:
 	DocFileStatus getStatus() const { return _currentStatus; }
 
 	Document getDocument() { return _doc; }
+
+	// Swap the internal document pointer (used by async reload)
+	void setDocument(Document doc, ScintillaEditView* pscratchTilla);
+	void setTimestamp(FILETIME timestamp) { _timeStamp = timestamp; }
 
 	void setDirty(bool dirty);
 

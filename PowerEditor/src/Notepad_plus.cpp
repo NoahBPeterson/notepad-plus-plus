@@ -6642,10 +6642,18 @@ void Notepad_plus::notifyBufferChanged(Buffer * buffer, int mask)
 				// buffer in Notepad++ is synchronized with the file on disk
 				buffer->setUnsync(false);
 
-				doReload(buffer->getID(), false);
-				if (mainActive || subActive)
+				// For network files with auto-update, use async reload to avoid blocking the UI
+				if (buffer->isFromNetwork() && autoUpdate)
 				{
-					performPostReload(mainActive?MAIN_VIEW:SUB_VIEW);
+					MainFileManager.reloadBufferAsync(buffer->getID(), _pPublicInterface->getHSelf());
+				}
+				else
+				{
+					doReload(buffer->getID(), false);
+					if (mainActive || subActive)
+					{
+						performPostReload(mainActive ? MAIN_VIEW : SUB_VIEW);
+					}
 				}
 				break;
 			}
@@ -6850,9 +6858,18 @@ void Notepad_plus::notifyBufferActivated(BufferID bufid, int view)
 	bool reload = buf->getNeedReload();
 	if (!reload && isCurrBuffDetection)
 	{
-		// Buffer has been activated, now check for file modification
-		// If enabled for current buffer
-		buf->checkFileState();
+		if (buf->isFromNetwork())
+		{
+			// Defer the file state check for network files to avoid blocking
+			// the UI thread when the network share is slow or unavailable
+			::PostMessage(_pPublicInterface->getHSelf(),
+				NPPM_INTERNAL_CHECKFILESTATE_ASYNC,
+				reinterpret_cast<WPARAM>(bufid), view);
+		}
+		else
+		{
+			buf->checkFileState();
+		}
 	}
 
 	_linkTriggered = true;
