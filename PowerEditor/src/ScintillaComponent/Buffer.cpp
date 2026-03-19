@@ -1682,6 +1682,11 @@ BufferID FileManager::loadFileAsync(const wchar_t* filename, HWND hNotifyWnd, in
 	Buffer* newBuf = new Buffer(this, _nextBufferID, placeholderDoc, DOC_REGULAR, fullpath, isLargeFile);
 	BufferID id = newBuf;
 	newBuf->_id = id;
+
+	// Set the timestamp now so checkFileState() won't see a mismatch
+	// and trigger a spurious "file has been modified" dialog
+	if (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES)
+		newBuf->_timeStamp = attributes.ftLastWriteTime;
 	_buffers.push_back(newBuf);
 	++_nbBufs;
 	++_nextBufferID;
