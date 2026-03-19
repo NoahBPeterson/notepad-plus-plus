@@ -432,6 +432,11 @@ BufferID Notepad_plus::doOpen(const wstring& fileName, bool isRecursive, bool is
 			buffer->setLoadedDirty(true);
 		}
 	}
+	else if (PathIsNetworkPath(longFileName))
+	{
+		// For network files, load asynchronously to avoid blocking the UI
+		buffer = MainFileManager.loadFileAsync(longFileName, _pPublicInterface->getHSelf(), encoding);
+	}
 	else
 	{
 		buffer = MainFileManager.loadFile(longFileName, static_cast<Document>(NULL), encoding);

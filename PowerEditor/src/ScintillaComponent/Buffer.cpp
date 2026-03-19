@@ -1460,6 +1460,264 @@ bool FileManager::reloadBufferAsync(BufferID id, HWND hNotifyWnd)
 }
 
 
+static DWORD WINAPI asyncLoadWorker(LPVOID param)
+{
+	AsyncLoadData* data = static_cast<AsyncLoadData*>(param);
+	data->success = false;
+
+	NppParameters& nppParam = NppParameters::getInstance();
+	const NppGUI& nppGui = nppParam.getNppGUI();
+
+	// Get file timestamp (OK to block here, we're on a background thread)
+	WIN32_FILE_ATTRIBUTE_DATA attributes{};
+	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
+	if (::GetFileAttributesEx(data->fullPathName.c_str(), GetFileExInfoStandard, &attributes) != 0)
+	{
+		data->fileTimestamp = attributes.ftLastWriteTime;
+	}
+
+	// Check network directory accessibility (same guard as loadFileData)
+	if (PathIsNetworkPath(data->fullPathName.c_str()))
+	{
+		wchar_t dir[MAX_PATH]{};
+		wcscpy_s(dir, data->fullPathName.c_str());
+		PathRemoveFileSpec(dir);
+		if (!doesDirectoryExist(dir))
+		{
+			::PostMessage(data->hNotifyWnd, NPPM_INTERNAL_ASYNC_LOAD_FAILED,
+				reinterpret_cast<WPARAM>(data), 0);
+			return 0;
+		}
+	}
+
+	FILE* fp = _wfopen(data->fullPathName.c_str(), L"rb");
+	if (!fp)
+	{
+		::PostMessage(data->hNotifyWnd, NPPM_INTERNAL_ASYNC_LOAD_FAILED,
+			reinterpret_cast<WPARAM>(data), 0);
+		return 0;
+	}
+
+	char* buffer = new char[blockSize + 8]; // +8 for incomplete multibyte char
+	bool success = true;
+	EolType format = EolType::unknown;
+	int encoding = data->encoding;
+	bool isFirstTime = true;
+	int incompleteMultibyteChar = 0;
+	bool hasBOM = false;
+
+	size_t lenFile = 0;
+
+	do
+	{
+		lenFile = fread(buffer + incompleteMultibyteChar, 1, blockSize - incompleteMultibyteChar, fp) + incompleteMultibyteChar;
+		if (ferror(fp) != 0)
+		{
+			success = false;
+			break;
+		}
+
+		if (lenFile == 0)
+			break;
+
+		if (isFirstTime)
+		{
+			// Detect encoding
+			if (Utf8_16_Read::determineEncodingFromBOM(reinterpret_cast<unsigned char*>(buffer), lenFile) != uni8Bit)
+			{
+				encoding = -1;
+				hasBOM = true;
+			}
+			else if (encoding == -1)
+			{
+				if (nppGui._detectEncoding)
+				{
+					uchardet_t ud = uchardet_new();
+					uchardet_handle_data(ud, buffer, lenFile);
+					uchardet_data_end(ud);
+					const char* cs = uchardet_get_charset(ud);
+					if (_stricmp(cs, "TIS-620") != 0)
+						encoding = EncodingMapper::getInstance().getEncodingFromString(cs);
+					uchardet_delete(ud);
+				}
+			}
+
+			isFirstTime = false;
+		}
+
+		int loaderStatus = 0;
+
+		if (encoding != -1)
+		{
+			if (encoding == SC_CP_UTF8)
+			{
+				loaderStatus = data->loader->AddData(buffer, static_cast<Sci_Position>(lenFile));
+			}
+			else
+			{
+				std::string utf8Data = encodeToUtf8ThreadSafe(encoding, buffer, static_cast<int>(lenFile), &incompleteMultibyteChar);
+				loaderStatus = data->loader->AddData(utf8Data.c_str(), static_cast<Sci_Position>(utf8Data.size()));
+			}
+
+			if (format == EolType::unknown)
+				format = getEOLFormatForm(buffer, lenFile, EolType::unknown);
+		}
+		else
+		{
+			size_t lenConvert = data->unicodeConvertor.convert(buffer, lenFile);
+
+			if (!nppParam.isCurrentSystemCodepageUTF8())
+			{
+				loaderStatus = data->loader->AddData(data->unicodeConvertor.getNewBuf(), static_cast<Sci_Position>(lenConvert));
+				if (format == EolType::unknown)
+					format = getEOLFormatForm(data->unicodeConvertor.getNewBuf(), data->unicodeConvertor.getNewSize(), EolType::unknown);
+			}
+			else
+			{
+				UniMode uniMode = data->unicodeConvertor.getEncoding();
+
+				if (hasBOM || uniMode == uni16BE_NoBOM || uniMode == uni16LE_NoBOM || uniMode == uniUTF8_NoBOM || uniMode == uni7Bit)
+				{
+					if (uniMode == uni7Bit)
+						encoding = nppParam.currentSystemCodepage();
+
+					loaderStatus = data->loader->AddData(data->unicodeConvertor.getNewBuf(), static_cast<Sci_Position>(lenConvert));
+					if (format == EolType::unknown)
+						format = getEOLFormatForm(data->unicodeConvertor.getNewBuf(), data->unicodeConvertor.getNewSize(), EolType::unknown);
+				}
+				else
+				{
+					encoding = nppParam.defaultCodepage();
+					std::string utf8Data = encodeToUtf8ThreadSafe(encoding, buffer, static_cast<int>(lenFile), &incompleteMultibyteChar);
+					loaderStatus = data->loader->AddData(utf8Data.c_str(), static_cast<Sci_Position>(utf8Data.size()));
+
+					if (format == EolType::unknown)
+						format = getEOLFormatForm(buffer, lenFile, EolType::unknown);
+				}
+			}
+		}
+
+		if (loaderStatus != 0)
+		{
+			success = false;
+			break;
+		}
+
+		if (incompleteMultibyteChar != 0)
+		{
+			memcpy(buffer, buffer + blockSize - incompleteMultibyteChar, incompleteMultibyteChar);
+		}
+	}
+	while (lenFile > 0);
+
+	fclose(fp);
+	delete[] buffer;
+
+	if (success)
+	{
+		data->resultEncoding = encoding;
+
+		if (format == EolType::unknown)
+		{
+			const NewDocDefaultSettings& ndds = nppGui.getNewDocDefaultSettings();
+			data->resultEolFormat = ndds._format;
+		}
+		else
+		{
+			data->resultEolFormat = format;
+		}
+	}
+
+	data->success = success;
+	UINT msg = success ? NPPM_INTERNAL_ASYNC_LOAD_COMPLETE : NPPM_INTERNAL_ASYNC_LOAD_FAILED;
+	::PostMessage(data->hNotifyWnd, msg, reinterpret_cast<WPARAM>(data), 0);
+	return 0;
+}
+
+
+BufferID FileManager::loadFileAsync(const wchar_t* filename, HWND hNotifyWnd, int encoding)
+{
+	if (!filename)
+		return BUFFER_INVALID;
+
+	// Get file size with timeout
+	WIN32_FILE_ATTRIBUTE_DATA attributes{};
+	attributes.dwFileAttributes = INVALID_FILE_ATTRIBUTES;
+	bool isTimeout = false;
+	getFileAttributesExWithTimeout(filename, &attributes, 0, &isTimeout);
+
+	int64_t fileSize = 0;
+	if (attributes.dwFileAttributes != INVALID_FILE_ATTRIBUTES)
+	{
+		LARGE_INTEGER size{};
+		size.LowPart = attributes.nFileSizeLow;
+		size.HighPart = attributes.nFileSizeHigh;
+		fileSize = size.QuadPart;
+	}
+
+	const NppGUI& nppGui = NppParameters::getInstance().getNppGUI();
+	bool isLargeFile = false;
+	if (nppGui._largeFileRestriction._isEnabled)
+		isLargeFile = fileSize >= nppGui._largeFileRestriction._largeFileSizeDefInByte;
+
+	// Create a placeholder document for the tab
+	Document placeholderDoc = static_cast<Document>(_pscratchTilla->execute(SCI_CREATEDOCUMENT, 0,
+		isLargeFile ? SC_DOCUMENTOPTION_STYLES_NONE | SC_DOCUMENTOPTION_TEXT_LARGE : SC_DOCUMENTOPTION_TEXT_LARGE));
+
+	wchar_t fullpath[MAX_PATH]{};
+	if (isWin32NamespacePrefixedFileName(filename))
+	{
+		wcsncpy_s(fullpath, _countof(fullpath), filename, _TRUNCATE);
+	}
+	else
+	{
+		::GetFullPathName(filename, MAX_PATH, fullpath, nullptr);
+		if (wcschr(fullpath, '~'))
+		{
+			::GetLongPathName(fullpath, fullpath, MAX_PATH);
+		}
+	}
+
+	// Create the buffer with the placeholder document
+	Buffer* newBuf = new Buffer(this, _nextBufferID, placeholderDoc, DOC_REGULAR, fullpath, isLargeFile);
+	BufferID id = newBuf;
+	newBuf->_id = id;
+	_buffers.push_back(newBuf);
+	++_nbBufs;
+	++_nextBufferID;
+
+	// Create ILoader for background loading
+	int docOptions = SC_DOCUMENTOPTION_TEXT_LARGE;
+	if (isLargeFile)
+		docOptions |= SC_DOCUMENTOPTION_STYLES_NONE;
+
+	Scintilla::ILoader* loader = reinterpret_cast<Scintilla::ILoader*>(
+		_pscratchTilla->execute(SCI_CREATELOADER, static_cast<WPARAM>(fileSize), docOptions));
+	if (!loader)
+		return id; // Return buffer with empty placeholder
+
+	// Prepare async data
+	AsyncLoadData* data = new AsyncLoadData();
+	data->bufferID = id;
+	data->loader = loader;
+	data->fullPathName = fullpath;
+	data->encoding = encoding;
+	data->isLargeFile = isLargeFile;
+	data->hNotifyWnd = hNotifyWnd;
+
+	HANDLE hThread = ::CreateThread(nullptr, 0, asyncLoadWorker, data, 0, nullptr);
+	if (!hThread)
+	{
+		loader->Release();
+		delete data;
+		return id; // Return buffer with empty placeholder
+	}
+
+	::CloseHandle(hThread);
+	return id;
+}
+
+
 bool FileManager::deleteFile(BufferID id)
 {
 	if (id == BUFFER_INVALID)

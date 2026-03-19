@@ -2354,6 +2354,89 @@ LRESULT Notepad_plus::process(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPa
 			return TRUE;
 		}
 
+		case NPPM_INTERNAL_ASYNC_LOAD_COMPLETE:
+		{
+			AsyncLoadData* data = reinterpret_cast<AsyncLoadData*>(wParam);
+			Buffer* buf = MainFileManager.getBufferByID(data->bufferID);
+			if (buf && data->success)
+			{
+				// Convert ILoader to Document
+				Document newDoc = reinterpret_cast<Document>(data->loader->ConvertToDocument());
+
+				// Check if this buffer is currently visible in any view
+				bool mainVisible = (_mainEditView.getCurrentBufferID() == data->bufferID);
+				bool subVisible = (_subEditView.getCurrentBufferID() == data->bufferID);
+				unsigned long MODEVENTMASK_ON = NppParameters::getInstance().getScintillaModEventMask();
+
+				if (mainVisible)
+				{
+					_mainEditView.saveCurrentPos();
+					_mainEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_OFF);
+				}
+				if (subVisible)
+				{
+					_subEditView.saveCurrentPos();
+					_subEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_OFF);
+				}
+
+				// Swap the placeholder document for the loaded one
+				buf->setDocument(newDoc, &_mainEditView);
+
+				// Update buffer metadata
+				buf->setTimestamp(data->fileTimestamp);
+				MainFileManager.setLoadedBufferEncodingAndEol(buf, data->unicodeConvertor,
+					data->resultEncoding, data->resultEolFormat);
+				buf->setDirty(false);
+				buf->setLoadedDirty(false);
+
+				// Reattach to views
+				if (mainVisible)
+				{
+					_mainEditView.execute(SCI_SETDOCPOINTER, 0, buf->getDocument());
+					_mainEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_ON);
+					_mainEditView.restoreCurrentPosPreStep();
+				}
+				if (subVisible)
+				{
+					_subEditView.execute(SCI_SETDOCPOINTER, 0, buf->getDocument());
+					_subEditView.execute(SCI_SETMODEVENTMASK, MODEVENTMASK_ON);
+					_subEditView.restoreCurrentPosPreStep();
+				}
+
+				// Release the extra reference from SCI_CREATELOADER's initial AddRef
+				_mainEditView.execute(SCI_RELEASEDOCUMENT, 0, newDoc);
+
+				// Notify plugins that file has been opened
+				SCNotification scnN{};
+				scnN.nmhdr.code = NPPN_FILEOPENED;
+				scnN.nmhdr.hwndFrom = _pPublicInterface->getHSelf();
+				scnN.nmhdr.idFrom = reinterpret_cast<uptr_t>(data->bufferID);
+				_pluginsManager.notify(&scnN);
+
+				// Refresh UI
+				if (mainVisible || subVisible)
+				{
+					activateBuffer(data->bufferID, currentView(), true);
+				}
+			}
+			else
+			{
+				if (data->loader)
+					data->loader->Release();
+			}
+			delete data;
+			return TRUE;
+		}
+
+		case NPPM_INTERNAL_ASYNC_LOAD_FAILED:
+		{
+			AsyncLoadData* data = reinterpret_cast<AsyncLoadData*>(wParam);
+			if (data->loader)
+				data->loader->Release();
+			delete data;
+			return TRUE;
+		}
+
 		case NPPM_INTERNAL_STOPMONITORING:
 		{
 			Buffer *buf = reinterpret_cast<Buffer *>(wParam);

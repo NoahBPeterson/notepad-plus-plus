@@ -70,6 +70,26 @@ struct BufferViewInfo {
 
 const wchar_t UNTITLED_STR[] = L"new ";
 
+// Data passed between UI thread and background file load thread
+struct AsyncLoadData
+{
+	BufferID bufferID = nullptr;
+	Scintilla::ILoader* loader = nullptr;
+	std::wstring fullPathName;
+	int encoding = -1;
+	bool isLargeFile = false;
+	bool isReadOnly = false;
+	HWND hNotifyWnd = nullptr;
+
+	// Results (written by bg thread, read by UI thread after completion)
+	bool success = false;
+	int resultEncoding = -1;
+	EolType resultEolFormat = EolType::unknown;
+	LangType resultLanguage = L_TEXT;
+	Utf8_16_Read unicodeConvertor;
+	FILETIME fileTimestamp{};
+};
+
 // Data passed between UI thread and background reload thread
 struct AsyncReloadData
 {
@@ -123,6 +143,7 @@ public:
 	bool reloadBuffer(BufferID id);
 	bool reloadBufferDeferred(BufferID id);
 	bool reloadBufferAsync(BufferID id, HWND hNotifyWnd);
+	BufferID loadFileAsync(const wchar_t* filename, HWND hNotifyWnd, int encoding = -1);
 	SavingStatus saveBuffer(BufferID id, const wchar_t* filename, bool isCopy = false);
 	bool backupCurrentBuffer();
 	bool deleteBufferBackup(BufferID id);
